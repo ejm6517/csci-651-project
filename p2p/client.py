@@ -1,3 +1,5 @@
+"""TCP client operations for searching peers and downloading verified files."""
+
 from __future__ import annotations
 
 import queue
@@ -9,23 +11,32 @@ from pathlib import Path
 from typing import Any
 
 from p2p.chunker import ChunkAssembler, ChunkVerificationError, FileIntegrityError
-from p2p.config import CHUNK_SIZE, DEFAULT_DOWNLOAD_DIR
+from p2p.config import (
+    CHUNK_SIZE,
+    DEFAULT_CHUNK_RETRIES,
+    DEFAULT_CLIENT_TIMEOUT,
+    DEFAULT_DOWNLOAD_DIR,
+    DEFAULT_DOWNLOAD_WORKERS,
+    DEFAULT_SEARCH_WORKERS,
+)
 from p2p.peer_store import PeerInfo, PeerStore
 from p2p.protocol import ProtocolError, recv_message, send_message
 
-DEFAULT_CLIENT_TIMEOUT: float = 3.0
-DEFAULT_SEARCH_WORKERS: int = 8
-DEFAULT_DOWNLOAD_WORKERS: int = 4
-DEFAULT_CHUNK_RETRIES: int = 3
-
-
 class ClientError(Exception):
-    """Raised when a peer request fails or returns an invalid/error response."""
+    """Raised when a peer request or file transfer fails validation."""
 
 
 @dataclass
 class SearchResult:
-    """Aggregated search hit for a file across one or more remote peers."""
+    """Search hit aggregated across peers that offer identical file content.
+
+    :ivar file_id: SHA-256 ID of the complete file.
+    :ivar filename: Filename reported by the first matching peer.
+    :ivar size: File length in bytes.
+    :ivar chunk_size: Maximum chunk length in bytes.
+    :ivar chunk_count: Number of chunks in the file.
+    :ivar peers: Peers from which the file can be requested.
+    """
 
     file_id: str
     filename: str
@@ -37,7 +48,15 @@ class SearchResult:
 
 @dataclass(frozen=True)
 class RemoteFileInfo:
-    """Metadata and chunk hashes retrieved from a remote peer."""
+    """Validated file metadata returned by a remote peer.
+
+    :ivar file_id: SHA-256 ID of the complete file.
+    :ivar filename: Sanitized basename used for the default output path.
+    :ivar size: File length in bytes.
+    :ivar chunk_size: Maximum chunk length in bytes.
+    :ivar chunk_count: Number of chunks in the file.
+    :ivar chunk_hashes: Expected SHA-256 digest for each chunk.
+    """
 
     file_id: str
     filename: str
@@ -48,7 +67,16 @@ class RemoteFileInfo:
 
 
 class P2PClient:
-    """Client for querying and downloading files from remote peers over TCP."""
+    """Search peers and download files over the framed TCP protocol.
+
+    Searches use the peers in :class:`PeerStore`. Downloads verify every
+    chunk and the complete file against SHA-256 hashes supplied by a peer.
+
+    :ivar peer_store: Registry of peers available to search.
+    :ivar download_dir: Default destination directory for downloads.
+    :ivar socket_timeout: Timeout in seconds for each TCP socket.
+    :ivar max_workers: Maximum number of concurrent peer searches.
+    """
 
     def __init__(
         self,
@@ -57,6 +85,14 @@ class P2PClient:
         socket_timeout: float = DEFAULT_CLIENT_TIMEOUT,
         max_workers: int = DEFAULT_SEARCH_WORKERS,
     ) -> None:
+        """Create a client using the supplied peer registry.
+
+        :param peer_store: Registry containing discovered peer endpoints.
+        :param download_dir: Default destination for downloaded files.
+        :param socket_timeout: Timeout for TCP operations, in seconds.
+        :param max_workers: Maximum concurrent peer search requests.
+        :raises ValueError: If either timeout or worker count is not positive.
+        """
         if socket_timeout <= 0:
             raise ValueError("socket_timeout must be positive")
         if max_workers <= 0:
@@ -72,7 +108,15 @@ class P2PClient:
         header: dict[str, Any],
         payload: bytes = b"",
     ) -> tuple[dict[str, Any], bytes]:
-        """Open a TCP connection to peer, send a framed message, and return the response."""
+        """Send one framed request to a peer and receive its response.
+
+        :param peer: Destination peer address and identity.
+        :param header: JSON-serializable request header.
+        :param payload: Optional binary request payload.
+        :returns: The decoded response header and raw response payload.
+        :raises ClientError: If the connection, protocol exchange, or remote
+            request fails.
+        """
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(self.socket_timeout)
         try:
@@ -93,7 +137,13 @@ class P2PClient:
         return resp_header, resp_payload
 
     def search_peer(self, peer: PeerInfo, query: str) -> list[dict[str, Any]]:
-        """Query a single peer for files matching query."""
+        """Search one peer and validate its result records.
+
+        :param peer: Peer to query.
+        :param query: Case-insensitive substring query.
+        :returns: Valid result dictionaries from the peer.
+        :raises ClientError: If the request fails or its response is malformed.
+        """
         resp_header, _ = self.send_request(
             peer,
             {"type": "SEARCH", "query": query},
@@ -131,7 +181,15 @@ class P2PClient:
         return valid_items
 
     def search(self, query: str) -> list[SearchResult]:
-        """Search all known peers concurrently and aggregate matches by file_id."""
+        """Search all active peers concurrently and combine duplicate files.
+
+        Peers that fail an individual request are skipped; successful results
+        are grouped by file ID so identical files appear once.
+
+        :param query: Case-insensitive substring query; an empty query requests
+            all files.
+        :returns: Aggregated matches and the peers offering each match.
+        """
         peers = self.peer_store.list_peers(prune=True)
         if not peers:
             return []
@@ -173,7 +231,14 @@ class P2PClient:
         return list(aggregated.values())
 
     def fetch_file_info(self, peer: PeerInfo, file_id: str) -> RemoteFileInfo:
-        """Request file metadata and chunk hashes for file_id from a peer."""
+        """Retrieve and validate metadata needed for a download.
+
+        :param peer: Peer that should have the requested file.
+        :param file_id: Complete-file SHA-256 ID.
+        :returns: Validated file metadata and chunk digests.
+        :raises ValueError: If ``file_id`` is empty.
+        :raises ClientError: If the peer request fails or metadata is invalid.
+        """
         if not file_id:
             raise ValueError("file_id must be non-empty")
 
@@ -241,7 +306,16 @@ class P2PClient:
         raise last_error or ClientError(f"Failed to fetch FILE_INFO for {file_id}")
 
     def fetch_chunk(self, peer: PeerInfo, file_id: str, chunk_index: int) -> bytes:
-        """Request raw bytes for a single chunk from a peer."""
+        """Request one chunk from a peer.
+
+        :param peer: Peer that should have the requested file.
+        :param file_id: Complete-file SHA-256 ID.
+        :param chunk_index: Zero-based chunk index.
+        :returns: Raw bytes for the requested chunk.
+        :raises ValueError: If the file ID is empty or the index is negative.
+        :raises ClientError: If the request fails or the response metadata
+            does not match the request.
+        """
         if not file_id:
             raise ValueError("file_id must be non-empty")
         if chunk_index < 0:
@@ -271,7 +345,16 @@ class P2PClient:
         file_id: str,
         output_path: Path | None = None,
     ) -> Path:
-        """Download all chunks of file_id sequentially from peer and verify integrity."""
+        """Download and verify a file sequentially from one peer.
+
+        :param peer: Peer from which to download.
+        :param file_id: Complete-file SHA-256 ID.
+        :param output_path: Optional destination path; defaults to
+            ``download_dir / filename``.
+        :returns: Path to the verified downloaded file.
+        :raises ClientError: If a request, chunk check, or file-integrity check
+            fails. Any partial staging file is removed.
+        """
         file_info = self.fetch_file_info(peer, file_id)
         target_path = (
             Path(output_path)
@@ -304,7 +387,24 @@ class P2PClient:
         max_workers: int = DEFAULT_DOWNLOAD_WORKERS,
         max_retries: int = DEFAULT_CHUNK_RETRIES,
     ) -> Path:
-        """Download chunks concurrently across peers with retries on failure or hash mismatch."""
+        """Download and verify chunks concurrently across available peers.
+
+        Each chunk is assigned to a peer in turn and retried after a request
+        failure or digest mismatch. A final SHA-256 check protects against
+        inconsistent metadata or assembly errors.
+
+        :param peers: Candidate peers that may provide the file.
+        :param file_id: Complete-file SHA-256 ID.
+        :param output_path: Optional destination path; defaults to
+            ``download_dir / filename``.
+        :param max_workers: Maximum number of concurrent chunk workers.
+        :param max_retries: Number of additional attempts for a failed chunk.
+        :returns: Path to the verified downloaded file.
+        :raises ValueError: If the worker count is not positive or retries are
+            negative.
+        :raises ClientError: If no peer is available or the transfer cannot
+            be completed and verified. Any partial staging file is removed.
+        """
         if not peers:
             raise ClientError("No peers available to download from")
         if max_workers <= 0:

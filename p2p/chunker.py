@@ -1,3 +1,5 @@
+"""File chunking, hashing, verification, and assembly utilities."""
+
 from __future__ import annotations
 
 import hashlib
@@ -9,20 +11,31 @@ from p2p.config import CHUNK_SIZE
 
 
 class ChunkVerificationError(ValueError):
-    """Raised when a chunk fails SHA-256 verification or is out of bounds."""
+    """Raised when a chunk is out of bounds or fails SHA-256 verification."""
 
 
 class FileIntegrityError(ValueError):
-    """Raised when the reassembled file fails full-file SHA-256 verification."""
+    """Raised when an assembled file is incomplete or fails SHA-256 verification."""
 
 
 def sha256_bytes(data: bytes) -> str:
-    """Return the lowercase hex SHA-256 digest of a byte sequence."""
+    """Return the lowercase hexadecimal SHA-256 digest of *data*.
+
+    :param data: Byte sequence to hash.
+    :returns: The 64-character hexadecimal digest.
+    """
     return hashlib.sha256(data).hexdigest()
 
 
 def compute_file_hash(file_path: Path, chunk_size: int = CHUNK_SIZE) -> str:
-    """Compute the full-file SHA-256 digest using streaming reads."""
+    """Compute a file's SHA-256 digest using bounded-memory reads.
+
+    :param file_path: File to read.
+    :param chunk_size: Number of bytes read per iteration.
+    :returns: The lowercase hexadecimal SHA-256 digest.
+    :raises ValueError: If ``chunk_size`` is not positive.
+    :raises OSError: If the file cannot be opened or read.
+    """
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
 
@@ -37,7 +50,15 @@ def compute_file_hash(file_path: Path, chunk_size: int = CHUNK_SIZE) -> str:
 
 
 def get_chunk_count(file_size: int, chunk_size: int = CHUNK_SIZE) -> int:
-    """Return the total number of chunks for a given byte length."""
+    """Return the number of chunks needed to hold a file.
+
+    An empty file has zero chunks.
+
+    :param file_size: File length in bytes.
+    :param chunk_size: Maximum number of bytes per chunk.
+    :returns: The number of chunks.
+    :raises ValueError: If the size is negative or the chunk size is not positive.
+    """
     if file_size < 0:
         raise ValueError("file_size cannot be negative")
     if chunk_size <= 0:
@@ -52,7 +73,18 @@ def read_chunk(
     chunk_index: int,
     chunk_size: int = CHUNK_SIZE,
 ) -> bytes:
-    """Read raw bytes for a single zero-based chunk index."""
+    """Read one zero-based chunk from a file.
+
+    The final chunk can be shorter than ``chunk_size``.
+
+    :param file_path: File to read.
+    :param chunk_index: Zero-based index of the requested chunk.
+    :param chunk_size: Maximum number of bytes in each chunk.
+    :returns: The requested chunk's bytes.
+    :raises ValueError: If the index is negative or the chunk size is not positive.
+    :raises IndexError: If the index is beyond the file's final chunk.
+    :raises OSError: If the file cannot be accessed.
+    """
     if chunk_index < 0:
         raise ValueError("chunk_index cannot be negative")
     if chunk_size <= 0:
@@ -76,7 +108,16 @@ def hash_chunk(
     chunk_index: int,
     chunk_size: int = CHUNK_SIZE,
 ) -> str:
-    """Return the SHA-256 hex digest of a single chunk."""
+    """Return the SHA-256 digest of one zero-based file chunk.
+
+    :param file_path: File containing the chunk.
+    :param chunk_index: Zero-based index of the requested chunk.
+    :param chunk_size: Maximum number of bytes in each chunk.
+    :returns: The lowercase hexadecimal SHA-256 digest.
+    :raises ValueError: If the index is negative or the chunk size is not positive.
+    :raises IndexError: If the index is beyond the file's final chunk.
+    :raises OSError: If the file cannot be accessed.
+    """
     return sha256_bytes(read_chunk(file_path, chunk_index, chunk_size))
 
 
@@ -84,7 +125,14 @@ def compute_chunk_hashes(
     file_path: Path,
     chunk_size: int = CHUNK_SIZE,
 ) -> list[str]:
-    """Return ordered SHA-256 hex digests for every chunk in the file."""
+    """Return SHA-256 digests for all chunks, in file order.
+
+    :param file_path: File whose chunks will be hashed.
+    :param chunk_size: Maximum number of bytes in each chunk.
+    :returns: One lowercase hexadecimal digest per chunk.
+    :raises ValueError: If the chunk size is not positive.
+    :raises OSError: If the file cannot be accessed.
+    """
     file_size = file_path.stat().st_size
     total_chunks = get_chunk_count(file_size, chunk_size)
     return [
@@ -95,7 +143,19 @@ def compute_chunk_hashes(
 
 @dataclass
 class ChunkAssembler:
-    """Reassembles verified chunks into a target file and checks full-file integrity."""
+    """Reassemble verified chunks and atomically promote the completed file.
+
+    Chunks may be written in any order. They are checked against their
+    expected length and SHA-256 digest before being written to a sibling
+    ``.part`` staging file. :meth:`finalize` verifies the complete file hash
+    before replacing the output path.
+
+    :ivar output_path: Destination for the verified file.
+    :ivar total_size: Expected file length in bytes.
+    :ivar chunk_hashes: Expected SHA-256 digest for each chunk, in order.
+    :ivar expected_file_hash: Expected SHA-256 digest of the complete file.
+    :ivar chunk_size: Maximum number of bytes per chunk.
+    """
 
     output_path: Path
     total_size: int
@@ -106,6 +166,11 @@ class ChunkAssembler:
     _part_path: Path = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        """Validate metadata and create the preallocated staging file.
+
+        :raises ValueError: If the size, chunk size, or digest count is invalid.
+        :raises OSError: If the staging file cannot be created.
+        """
         if self.total_size < 0:
             raise ValueError("total_size cannot be negative")
         if self.chunk_size <= 0:
@@ -128,18 +193,31 @@ class ChunkAssembler:
 
     @property
     def total_chunks(self) -> int:
+        """Return the number of chunks required by the file metadata."""
         return len(self.chunk_hashes)
 
     @property
     def is_complete(self) -> bool:
+        """Return whether every expected chunk has been accepted."""
         return len(self._received_chunks) == self.total_chunks
 
     def _expected_chunk_length(self, chunk_index: int) -> int:
+        """Return the exact byte length expected at *chunk_index*."""
         offset = chunk_index * self.chunk_size
         return min(self.chunk_size, self.total_size - offset)
 
     def write_chunk(self, chunk_index: int, data: bytes) -> bool:
-        """Verify and write a single chunk. Returns True if newly accepted."""
+        """Verify and write one chunk at its calculated file offset.
+
+        Rewriting an already accepted chunk is a no-op.
+
+        :param chunk_index: Zero-based chunk index.
+        :param data: Raw bytes received for that chunk.
+        :returns: ``True`` if the chunk was written, or ``False`` if it had
+            already been accepted.
+        :raises ChunkVerificationError: If the index, length, or digest is invalid.
+        :raises OSError: If the staging file cannot be written.
+        """
         if chunk_index < 0 or chunk_index >= self.total_chunks:
             raise ChunkVerificationError(
                 f"chunk_index {chunk_index} out of range [0, {self.total_chunks})"
@@ -170,7 +248,13 @@ class ChunkAssembler:
         return True
 
     def finalize(self) -> Path:
-        """Verify full-file SHA-256 and promote the assembled file to output_path."""
+        """Verify the complete file and replace the destination with it.
+
+        :returns: The destination path.
+        :raises FileIntegrityError: If chunks are missing or the complete-file
+            digest does not match the expected digest.
+        :raises OSError: If the staging file cannot be read or promoted.
+        """
         if not self.is_complete:
             missing = sorted(set(range(self.total_chunks)) - self._received_chunks)
             raise FileIntegrityError(
@@ -188,6 +272,6 @@ class ChunkAssembler:
         return self.output_path
 
     def abort(self) -> None:
-        """Remove any partial staging file if transfer fails or is canceled."""
+        """Remove the staging file, if it exists."""
         if self._part_path.exists():
             self._part_path.unlink()

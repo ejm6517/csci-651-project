@@ -1,3 +1,5 @@
+"""Concurrent TCP server for peer search and chunk-transfer requests."""
+
 from __future__ import annotations
 
 import socket
@@ -6,16 +8,27 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from p2p.chunker import read_chunk
+from p2p.config import (
+    DEFAULT_ACCEPT_TIMEOUT,
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_SOCKET_TIMEOUT,
+)
 from p2p.indexer import Indexer
 from p2p.protocol import ProtocolError, recv_message, send_message
 
-DEFAULT_SOCKET_TIMEOUT: float = 5.0
-DEFAULT_ACCEPT_TIMEOUT: float = 0.2
-DEFAULT_MAX_WORKERS: int = 16
-
-
 class TCPServer:
-    """Multi-threaded TCP server handling framed messages with clean shutdown."""
+    """Serve framed requests using a bounded pool of connection workers.
+
+    The server supports ``PING``, ``SEARCH``, ``FILE_INFO``, and ``GET_CHUNK``
+    requests. File data is read from the supplied :class:`Indexer`.
+
+    :ivar host: IPv4 interface on which the server listens.
+    :ivar port: Configured TCP port; zero requests an ephemeral port.
+    :ivar indexer: Catalog used to answer file requests.
+    :ivar max_workers: Maximum concurrent connection handlers.
+    :ivar socket_timeout: Timeout for reads on accepted connections.
+    :ivar accept_timeout: Timeout for each accept-loop poll.
+    """
 
     def __init__(
         self,
@@ -26,6 +39,16 @@ class TCPServer:
         socket_timeout: float = DEFAULT_SOCKET_TIMEOUT,
         accept_timeout: float = DEFAULT_ACCEPT_TIMEOUT,
     ) -> None:
+        """Configure the TCP listener.
+
+        :param host: Local IPv4 address to bind.
+        :param port: TCP port to bind; zero selects an available port.
+        :param indexer: Catalog used for search and file requests.
+        :param max_workers: Maximum number of concurrent handlers.
+        :param socket_timeout: Accepted-connection read timeout in seconds.
+        :param accept_timeout: Listener polling timeout in seconds.
+        :raises ValueError: If ``max_workers`` is not positive.
+        """
         if max_workers <= 0:
             raise ValueError("max_workers must be positive")
         self.host = host
@@ -44,7 +67,10 @@ class TCPServer:
 
     @property
     def address(self) -> tuple[str, int]:
-        """Return the bound (host, port) tuple after listen() or start()."""
+        """Return the bound IPv4 address and TCP port.
+
+        :raises RuntimeError: If the server has not bound its socket.
+        """
         if self._sock is None:
             raise RuntimeError("Server socket is not bound")
         addr = self._sock.getsockname()
@@ -52,11 +78,16 @@ class TCPServer:
 
     @property
     def is_running(self) -> bool:
-        """Return True if the accept loop thread is active."""
+        """Return whether the TCP accept-loop thread is active."""
         return self._loop_thread is not None and self._loop_thread.is_alive()
 
     def listen(self, backlog: int = 64) -> tuple[str, int]:
-        """Bind and start listening on the configured host and port."""
+        """Bind the socket and begin listening without starting workers.
+
+        :param backlog: Maximum pending connection queue length.
+        :returns: The bound IPv4 address and TCP port.
+        :raises OSError: If the socket cannot bind or listen.
+        """
         if self._sock is not None:
             return self.address
 
@@ -69,7 +100,12 @@ class TCPServer:
         return self.address
 
     def start(self, backlog: int = 64) -> tuple[str, int]:
-        """Bind socket, start worker pool, and run accept loop in background."""
+        """Start the worker pool and background accept loop.
+
+        :param backlog: Maximum pending connection queue length.
+        :returns: The bound IPv4 address and TCP port.
+        :raises OSError: If the socket cannot bind or listen.
+        """
         if self.is_running:
             return self.address
 
@@ -88,7 +124,7 @@ class TCPServer:
         return addr
 
     def _accept_loop(self) -> None:
-        """Accept incoming connections until stop_event is set."""
+        """Accept connections and submit them to the worker pool."""
         assert self._sock is not None
         assert self._executor is not None
 
@@ -118,7 +154,7 @@ class TCPServer:
                 break
 
     def _run_connection(self, conn: socket.socket) -> None:
-        """Track connection lifecycle and ensure cleanup on exit."""
+        """Track one connection and remove it from the active set on exit."""
         try:
             self.handle_connection(conn)
         finally:
@@ -195,7 +231,12 @@ class TCPServer:
         header: dict[str, Any],
         payload: bytes,
     ) -> tuple[dict[str, Any], bytes]:
-        """Route a single decoded frame and return (response_header, response_payload)."""
+        """Route a decoded request and return its response frame.
+
+        :param header: Decoded JSON request header.
+        :param payload: Raw request body; currently unused by supported routes.
+        :returns: Response header and binary response payload.
+        """
         del payload
         msg_type = header.get("type")
 
@@ -214,7 +255,10 @@ class TCPServer:
         }, b""
 
     def handle_connection(self, conn: socket.socket) -> None:
-        """Process framed messages on a single connection until EOF or stop."""
+        """Handle framed requests on a connection until EOF or shutdown.
+
+        :param conn: Accepted TCP connection. The method closes it on return.
+        """
         conn.settimeout(self.socket_timeout)
         try:
             while not self._stop_event.is_set():
@@ -237,7 +281,10 @@ class TCPServer:
             conn.close()
 
     def stop(self, timeout: float = 3.0) -> None:
-        """Signal shutdown, close sockets, and wait for worker threads to finish."""
+        """Stop accepting connections and close active sockets.
+
+        :param timeout: Maximum wait in seconds for the accept-loop thread.
+        """
         self._stop_event.set()
 
         if self._sock is not None:

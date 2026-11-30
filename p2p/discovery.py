@@ -1,3 +1,5 @@
+"""Discover peers by exchanging UDP announcements containing TCP endpoints."""
+
 from __future__ import annotations
 
 import ipaddress
@@ -6,13 +8,13 @@ import socket
 import threading
 from typing import Any, Literal, overload
 
+from p2p.config import (
+    DEFAULT_BROADCAST_INTERVAL,
+    DEFAULT_DISCOVERY_PORT,
+    DEFAULT_POLL_TIMEOUT,
+    MAX_DATAGRAM_BYTES,
+)
 from p2p.peer_store import PeerStore
-
-DEFAULT_DISCOVERY_PORT: int = 37020
-DEFAULT_BROADCAST_INTERVAL: float = 2.0
-DEFAULT_POLL_TIMEOUT: float = 0.2
-MAX_DATAGRAM_BYTES: int = 4096
-
 
 def _normalize_advertised_host(host: str) -> str:
     """Validate and normalize a concrete IPv4 address for TCP connections."""
@@ -30,7 +32,15 @@ def encode_announcement(
     tcp_port: int,
     host: str | None = None,
 ) -> bytes:
-    """Encode a UDP peer discovery announcement as UTF-8 JSON bytes."""
+    """Encode a UDP discovery announcement as compact UTF-8 JSON.
+
+    :param peer_id: Unique identifier of the announcing peer.
+    :param tcp_port: TCP port on which the peer accepts client requests.
+    :param host: Optional IPv4 address peers should use for TCP connections.
+        When omitted, receivers use the UDP packet's source address.
+    :returns: The encoded announcement datagram.
+    :raises ValueError: If the peer ID, TCP port, or advertised host is invalid.
+    """
     if not peer_id:
         raise ValueError("peer_id must be non-empty")
     if tcp_port <= 0 or tcp_port > 65535:
@@ -67,7 +77,18 @@ def decode_announcement(
     *,
     include_host: bool = False,
 ) -> tuple[str, int] | tuple[str, int, str | None] | None:
-    """Decode an announcement, optionally returning its advertised host."""
+    """Decode and validate a peer announcement.
+
+    Announcements from older nodes may omit the host. In that case, the
+    three-item result contains ``None`` for the host, allowing callers to use
+    the datagram's source address.
+
+    :param data: Received UTF-8 JSON datagram.
+    :param include_host: Include the advertised host as a third result item.
+    :returns: ``(peer_id, tcp_port)`` by default, or
+        ``(peer_id, tcp_port, host)`` when requested. Invalid announcements
+        return ``None``.
+    """
     try:
         decoded: Any = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -104,7 +125,22 @@ def decode_announcement(
 
 
 class UDPDiscoveryService:
-    """Broadcasts local peer presence and listens for remote peer announcements."""
+    """Announce this node and register peers heard over UDP.
+
+    The listener accepts announcements on all local IPv4 interfaces. The
+    beacon sends to ``broadcast_address`` and advertises the TCP endpoint
+    supplied at construction.
+
+    :ivar peer_id: Unique ID announced by this node.
+    :ivar tcp_port: TCP port serving peer requests.
+    :ivar advertised_host: Optional connectable IPv4 address included in
+        announcements.
+    :ivar peer_store: Registry updated by valid remote announcements.
+    :ivar discovery_port: UDP port used for announcements and listening.
+    :ivar broadcast_address: UDP destination for periodic announcements.
+    :ivar broadcast_interval: Seconds between announcements.
+    :ivar poll_timeout: Timeout for listener receive polling.
+    """
 
     def __init__(
         self,
@@ -117,6 +153,21 @@ class UDPDiscoveryService:
         poll_timeout: float = DEFAULT_POLL_TIMEOUT,
         advertised_host: str | None = None,
     ) -> None:
+        """Configure the discovery listener and beacon.
+
+        :param peer_id: Unique identifier for this node.
+        :param tcp_port: Bound TCP port peers should connect to.
+        :param peer_store: Store to update when peers announce.
+        :param discovery_port: UDP listen/send port; ``0`` selects an
+            ephemeral listener port.
+        :param broadcast_address: IPv4 destination for announcements.
+        :param broadcast_interval: Seconds between UDP announcements.
+        :param poll_timeout: Listener socket polling timeout in seconds.
+        :param advertised_host: Optional connectable IPv4 address. If omitted,
+            a receiver uses the UDP sender address.
+        :raises ValueError: If an ID, port, interval, or advertised address is
+            invalid.
+        """
         if not peer_id:
             raise ValueError("peer_id must be non-empty")
         if tcp_port <= 0 or tcp_port > 65535:
@@ -145,19 +196,23 @@ class UDPDiscoveryService:
 
     @property
     def bound_port(self) -> int:
-        """Return the UDP port bound by the listener socket."""
+        """Return the UDP listener's bound port.
+
+        :raises RuntimeError: If the listener socket has not been opened.
+        """
         if self._recv_sock is None:
             raise RuntimeError("Discovery listener socket is not bound")
         return int(self._recv_sock.getsockname()[1])
 
     @property
     def is_running(self) -> bool:
-        """Return True if listener and beacon threads are active."""
+        """Return whether both discovery threads are active."""
         listener_alive = self._listener_thread is not None and self._listener_thread.is_alive()
         beacon_alive = self._beacon_thread is not None and self._beacon_thread.is_alive()
         return listener_alive and beacon_alive
 
     def _open_sockets(self) -> None:
+        """Create and bind the UDP listener and beacon sockets."""
         recv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         recv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         recv_sock.settimeout(self.poll_timeout)
@@ -171,7 +226,11 @@ class UDPDiscoveryService:
         self._send_sock = send_sock
 
     def announce_once(self) -> None:
-        """Send a single UDP announcement datagram immediately."""
+        """Send one announcement datagram immediately.
+
+        :raises RuntimeError: If the beacon socket has not been initialized.
+        :raises OSError: If the datagram cannot be sent.
+        """
         if self._send_sock is None:
             raise RuntimeError("Discovery send socket is not initialized")
 
@@ -183,7 +242,11 @@ class UDPDiscoveryService:
         self._send_sock.sendto(packet, (self.broadcast_address, self.discovery_port))
 
     def start(self) -> None:
-        """Start UDP listener and periodic broadcast beacon threads."""
+        """Open sockets and start the listener and periodic beacon threads.
+
+        Calling ``start`` on an already running service has no effect.
+        :raises OSError: If the listener socket cannot bind.
+        """
         if self.is_running:
             return
 
@@ -204,7 +267,7 @@ class UDPDiscoveryService:
         self._beacon_thread.start()
 
     def _listen_loop(self) -> None:
-        """Receive UDP announcements, register remote peers, and prune expired ones."""
+        """Receive announcements, refresh peers, and prune expired entries."""
         assert self._recv_sock is not None
 
         while not self._stop_event.is_set():
@@ -234,7 +297,7 @@ class UDPDiscoveryService:
             self.peer_store.prune_expired()
 
     def _beacon_loop(self) -> None:
-        """Broadcast peer announcements at broadcast_interval until stopped."""
+        """Send announcements until the service is stopped."""
         while not self._stop_event.is_set():
             try:
                 self.announce_once()
@@ -246,7 +309,10 @@ class UDPDiscoveryService:
                 break
 
     def stop(self, timeout: float = 2.0) -> None:
-        """Stop background threads and close UDP sockets."""
+        """Signal both threads to stop, close sockets, and join the threads.
+
+        :param timeout: Maximum wait in seconds for each background thread.
+        """
         self._stop_event.set()
 
         if self._recv_sock is not None:

@@ -1,21 +1,34 @@
+"""Length-prefixed JSON-header and binary-payload TCP framing."""
+
 from __future__ import annotations
 
 import json
 import socket
 from typing import Any
 
-FRAME_STRUCT_FORMAT = "!II"  # two big-endian unsigned 32-bit ints: header_len, payload_len
+#: Network byte order and two unsigned 32-bit lengths in each frame prefix.
+FRAME_STRUCT_FORMAT = "!II"
+#: Number of bytes in the fixed-size frame prefix.
 FRAME_HEADER_SIZE = 8
-MAX_HEADER_BYTES = 1024 * 1024  # 1 MiB safety cap
-MAX_PAYLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap
+#: Maximum accepted serialized JSON header size.
+MAX_HEADER_BYTES = 1024 * 1024
+#: Maximum accepted binary payload size.
+MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
 
 
 class ProtocolError(Exception):
-    """Raised when a framed TCP message is malformed, truncated, or exceeds limits."""
+    """Raised when a TCP frame is malformed, truncated, or oversized."""
 
 
 def send_exact(sock: socket.socket, data: bytes) -> None:
-    """Send the entire byte buffer over a connected socket."""
+    """Send all bytes in *data* over a connected socket.
+
+    :param sock: Connected socket to write to.
+    :param data: Bytes to transmit.
+    :raises OSError: If the socket write fails.
+    :raises ProtocolError: If the peer closes the connection before all bytes
+        are sent.
+    """
     view = memoryview(data)
     total_sent = 0
     length = len(data)
@@ -27,7 +40,15 @@ def send_exact(sock: socket.socket, data: bytes) -> None:
 
 
 def recv_exact(sock: socket.socket, nbytes: int) -> bytes:
-    """Read exact nbytes from a connected socket or raise ProtocolError on EOF."""
+    """Read exactly *nbytes* from a connected socket.
+
+    :param sock: Connected socket to read from.
+    :param nbytes: Number of bytes to receive.
+    :returns: The requested bytes.
+    :raises ValueError: If ``nbytes`` is negative.
+    :raises ProtocolError: If the peer closes before all bytes arrive.
+    :raises OSError: If the socket read fails.
+    """
     if nbytes < 0:
         raise ValueError("nbytes cannot be negative")
     if nbytes == 0:
@@ -51,7 +72,19 @@ def send_message(
     header: dict[str, Any],
     payload: bytes = b"",
 ) -> None:
-    """Serialize header as compact UTF-8 JSON and send with length prefixes."""
+    """Send one framed JSON header and binary payload.
+
+    The frame starts with two network-order unsigned integers: the JSON header
+    length and payload length. Each section is subject to the module's size
+    limits.
+
+    :param sock: Connected socket to write to.
+    :param header: JSON-serializable message header.
+    :param payload: Optional bytes-like message body.
+    :raises TypeError: If the header or payload has the wrong type.
+    :raises ProtocolError: If serialization fails or a size limit is exceeded.
+    :raises OSError: If the socket write fails.
+    """
     if not isinstance(header, dict):
         raise TypeError("header must be a dict")
     if not isinstance(payload, (bytes, bytearray, memoryview)):
@@ -88,7 +121,14 @@ def send_message(
 
 
 def recv_message(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
-    """Receive and decode one framed message, returning (header_dict, payload_bytes)."""
+    """Receive and decode one complete frame.
+
+    :param sock: Connected socket to read from.
+    :returns: A pair containing the decoded header and raw payload bytes.
+    :raises ProtocolError: If the frame is truncated, oversized, or contains
+        an invalid JSON header.
+    :raises OSError: If the socket read fails.
+    """
     import struct
 
     prefix = recv_exact(sock, FRAME_HEADER_SIZE)

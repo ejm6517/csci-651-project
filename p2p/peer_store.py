@@ -1,3 +1,5 @@
+"""Store discovered peers and expire entries that stop announcing."""
+
 from __future__ import annotations
 
 import threading
@@ -5,14 +7,21 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-DEFAULT_PEER_TTL: float = 15.0
+from p2p.config import DEFAULT_PEER_TTL
 
+#: Peer TCP endpoint represented as ``(host, port)``.
 PeerAddress = tuple[str, int]
 
 
 @dataclass(frozen=True)
 class PeerInfo:
-    """Snapshot of a known remote peer."""
+    """Immutable snapshot of a discovered peer.
+
+    :ivar peer_id: Peer's unique identifier from its discovery announcement.
+    :ivar host: IPv4 address to use for TCP connections.
+    :ivar tcp_port: Peer's TCP listening port.
+    :ivar last_seen: Monotonic timestamp of the most recent announcement.
+    """
 
     peer_id: str
     host: str
@@ -21,17 +30,30 @@ class PeerInfo:
 
     @property
     def address(self) -> PeerAddress:
+        """Return the peer's TCP host and port."""
         return (self.host, self.tcp_port)
 
 
 class PeerStore:
-    """Thread-safe registry of active remote peers with TTL expiration."""
+    """Thread-safe registry of peers, keyed by their TCP address.
+
+    Entries are refreshed by discovery announcements and can be pruned after
+    they have not been seen for :attr:`ttl` seconds.
+
+    :ivar ttl: Maximum age in seconds for a peer entry.
+    """
 
     def __init__(
         self,
         ttl: float = DEFAULT_PEER_TTL,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Create an empty registry.
+
+        :param ttl: Peer lifetime in seconds.
+        :param clock: Monotonic clock used to timestamp and expire peers.
+        :raises ValueError: If ``ttl`` is not positive.
+        """
         if ttl <= 0:
             raise ValueError("ttl must be positive")
         self.ttl = ttl
@@ -46,7 +68,15 @@ class PeerStore:
         tcp_port: int,
         seen_at: float | None = None,
     ) -> PeerInfo:
-        """Insert or refresh a peer entry and return its current PeerInfo."""
+        """Insert or refresh a peer by TCP address.
+
+        :param peer_id: Peer's unique identifier.
+        :param host: Peer's connectable IPv4 address.
+        :param tcp_port: Peer's TCP listening port.
+        :param seen_at: Optional timestamp; defaults to the configured clock.
+        :returns: The stored peer snapshot.
+        :raises ValueError: If the peer ID, host, or port is invalid.
+        """
         if not peer_id:
             raise ValueError("peer_id must be non-empty")
         if not host:
@@ -66,17 +96,32 @@ class PeerStore:
             return info
 
     def remove(self, host: str, tcp_port: int) -> bool:
-        """Remove a peer by address. Returns True if it existed."""
+        """Remove a peer by TCP address.
+
+        :param host: Peer address to remove.
+        :param tcp_port: Peer port to remove.
+        :returns: ``True`` if an entry existed at that address.
+        """
         with self._lock:
             return self._peers.pop((host, tcp_port), None) is not None
 
     def get(self, host: str, tcp_port: int) -> PeerInfo | None:
-        """Return PeerInfo for an address if present, else None."""
+        """Look up a peer by TCP address.
+
+        :param host: Peer address to look up.
+        :param tcp_port: Peer port to look up.
+        :returns: The peer snapshot, or ``None`` if it is not registered.
+        """
         with self._lock:
             return self._peers.get((host, tcp_port))
 
     def prune_expired(self, now: float | None = None) -> list[PeerInfo]:
-        """Remove and return peers whose last_seen is older than ttl."""
+        """Remove peers older than the configured TTL.
+
+        :param now: Optional current monotonic time, primarily useful for
+            deterministic callers and tests.
+        :returns: The peer entries removed as expired.
+        """
         current = self._clock() if now is None else now
         cutoff = current - self.ttl
         expired: list[PeerInfo] = []
@@ -90,12 +135,17 @@ class PeerStore:
         return expired
 
     def list_peers(self, prune: bool = True) -> list[PeerInfo]:
-        """Return a snapshot list of active peers, optionally pruning stale entries first."""
+        """Return a snapshot of known peers.
+
+        :param prune: Remove expired peers before taking the snapshot.
+        :returns: Current peer snapshots.
+        """
         if prune:
             self.prune_expired()
         with self._lock:
             return list(self._peers.values())
 
     def __len__(self) -> int:
+        """Return the number of registered peers."""
         with self._lock:
             return len(self._peers)

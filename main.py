@@ -1,3 +1,5 @@
+"""Command-line entry point for running a P2P file-sharing node."""
+
 from __future__ import annotations
 
 import argparse
@@ -10,21 +12,30 @@ from p2p.cli import P2PShell
 from p2p.client import P2PClient
 from p2p.config import (
     CHUNK_SIZE,
+    DEFAULT_BROADCAST_INTERVAL,
+    DEFAULT_DISCOVERY_PORT,
     DEFAULT_DOWNLOAD_DIR,
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_PEER_TTL,
     DEFAULT_SHARED_DIR,
 )
 from p2p.discovery import (
-    DEFAULT_BROADCAST_INTERVAL,
-    DEFAULT_DISCOVERY_PORT,
     UDPDiscoveryService,
 )
 from p2p.indexer import Indexer
-from p2p.peer_store import DEFAULT_PEER_TTL, PeerStore
-from p2p.server import DEFAULT_MAX_WORKERS, TCPServer
+from p2p.peer_store import PeerStore
+from p2p.server import TCPServer
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse command-line arguments for a P2P file-sharing node."""
+    """Parse options that configure one P2P node.
+
+    :param argv: Optional argument sequence. When omitted, command-line
+        arguments are read from ``sys.argv``.
+    :returns: Namespace containing peer identity, network, directory, and
+        worker settings.
+    :raises SystemExit: If arguments are invalid or help is requested.
+    """
     parser = argparse.ArgumentParser(
         prog="main.py",
         description="Run a peer-to-peer file-sharing node.",
@@ -104,7 +115,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def run_node(args: argparse.Namespace) -> int:
-    """Start node services, run the interactive shell, and shut down cleanly."""
+    """Start a node's services and run its interactive shell.
+
+    The shared directory is indexed before the TCP and UDP services start.
+    Services are stopped after the shell exits.
+
+    :param args: Options returned by :func:`parse_args`.
+    :returns: Zero after a normal shell exit.
+    :raises OSError: If a network socket or required directory cannot be
+        opened.
+    """
     shared_dir = Path(args.shared_dir)
     download_dir = Path(args.download_dir)
     shared_dir.mkdir(parents=True, exist_ok=True)
@@ -154,7 +174,11 @@ def run_node(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point."""
+    """Parse arguments and run a node.
+
+    :param argv: Optional command-line arguments; defaults to ``sys.argv``.
+    :returns: Process exit status returned by :func:`run_node`.
+    """
     args = parse_args(argv)
     return run_node(args)
 

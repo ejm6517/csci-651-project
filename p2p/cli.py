@@ -1,3 +1,5 @@
+"""Interactive commands for inspecting peers and sharing files."""
+
 from __future__ import annotations
 
 import cmd
@@ -11,7 +13,11 @@ from p2p.peer_store import PeerInfo, PeerStore
 
 
 def format_bytes(num_bytes: int) -> str:
-    """Format a byte count into a compact human-readable string."""
+    """Format a byte count using binary units.
+
+    :param num_bytes: Number of bytes to format.
+    :returns: A compact string using bytes, KiB, MiB, GiB, or TiB.
+    """
     if num_bytes < 1024:
         return f"{num_bytes} B"
     units = ("KiB", "MiB", "GiB", "TiB")
@@ -24,7 +30,17 @@ def format_bytes(num_bytes: int) -> str:
 
 
 class P2PShell(cmd.Cmd):
-    """Interactive command-line interface for a P2P file-sharing node."""
+    """Run the interactive command loop for one P2P node.
+
+    Available commands are ``peers``, ``local``, ``search``, ``download``,
+    ``quit``, and ``exit``. Search results are cached so a download can refer
+    to a result by its one-based index or file ID.
+
+    :ivar peer_id: ID displayed for this node.
+    :ivar indexer: Local shared-file catalog.
+    :ivar peer_store: Registry of discovered peers.
+    :ivar client: Network client used to search and download.
+    """
 
     intro = "P2P file-sharing shell ready. Type 'help' or '?' for commands."
     prompt = "p2p> "
@@ -38,6 +54,15 @@ class P2PShell(cmd.Cmd):
         stdin: TextIO | None = None,
         stdout: TextIO | None = None,
     ) -> None:
+        """Create a shell around the node's local and network services.
+
+        :param peer_id: ID displayed for this node.
+        :param indexer: Catalog of files shared by this node.
+        :param peer_store: Registry of discovered peers.
+        :param client: Client used for remote requests and downloads.
+        :param stdin: Optional input stream; defaults to ``sys.stdin``.
+        :param stdout: Optional output stream; defaults to ``sys.stdout``.
+        """
         super().__init__(
             stdin=stdin if stdin is not None else io.StringIO(""),
             stdout=stdout if stdout is not None else io.StringIO(),
@@ -58,7 +83,7 @@ class P2PShell(cmd.Cmd):
         self._last_results: list[SearchResult] = []
 
     def run(self) -> None:
-        """Start the interactive command loop and handle Ctrl+C / EOF cleanly."""
+        """Run the command loop, handling Ctrl+C as a clean exit."""
         try:
             self.cmdloop()
         except KeyboardInterrupt:
@@ -66,11 +91,17 @@ class P2PShell(cmd.Cmd):
             self.stdout.flush()
 
     def emptyline(self) -> bool:
-        """Do not repeat the previous command on an empty line."""
+        """Avoid repeating the previous command for blank input."""
         return False
 
     def do_peers(self, arg: str) -> bool:
-        """List active known peers: peers"""
+        """List known peers and their TCP endpoints.
+
+        Usage: ``peers``
+
+        :param arg: Ignored command text.
+        :returns: ``False`` to keep the shell running.
+        """
         del arg
         peers = self.peer_store.list_peers(prune=True)
         if not peers:
@@ -85,7 +116,13 @@ class P2PShell(cmd.Cmd):
         return False
 
     def do_local(self, arg: str) -> bool:
-        """Rescan and list locally shared files: local"""
+        """Rescan and list files in the local shared directory.
+
+        Usage: ``local``
+
+        :param arg: Ignored command text.
+        :returns: ``False`` to keep the shell running.
+        """
         del arg
         files = self.indexer.scan()
         if not files:
@@ -102,7 +139,13 @@ class P2PShell(cmd.Cmd):
         return False
 
     def do_search(self, arg: str) -> bool:
-        """Search known peers for files: search [query]"""
+        """Search active peers for filenames or file IDs.
+
+        Usage: ``search [query]``. An empty query lists all matching files.
+
+        :param arg: Optional case-insensitive substring query.
+        :returns: ``False`` to keep the shell running.
+        """
         query = arg.strip()
         results = self.client.search(query)
         self._last_results = results
@@ -123,7 +166,7 @@ class P2PShell(cmd.Cmd):
         return False
 
     def _resolve_target(self, token: str) -> tuple[str, list[PeerInfo]] | None:
-        """Resolve a search result index (1-based), full file_id, or unique prefix."""
+        """Resolve a result index or file ID to candidate peers."""
         if token.isdigit():
             index = int(token) - 1
             if 0 <= index < len(self._last_results):
@@ -148,7 +191,14 @@ class P2PShell(cmd.Cmd):
         return token, active_peers
 
     def do_download(self, arg: str) -> bool:
-        """Download a file by search result index or file_id: download <index|file_id>"""
+        """Download a search result or file ID and verify its integrity.
+
+        Usage: ``download <index|file_id>``. An index refers to the most
+        recent search result; a full ID or unique ID prefix can also be used.
+
+        :param arg: Search result index or file ID.
+        :returns: ``False`` to keep the shell running.
+        """
         tokens = shlex.split(arg.strip())
         if not tokens:
             self.stdout.write("Usage: download <index|file_id>\n")
@@ -181,17 +231,31 @@ class P2PShell(cmd.Cmd):
         return False
 
     def do_quit(self, arg: str) -> bool:
-        """Exit the P2P shell: quit"""
+        """Exit the shell.
+
+        Usage: ``quit``
+
+        :param arg: Ignored command text.
+        :returns: ``True`` to stop the command loop.
+        """
         del arg
         self.stdout.write("Goodbye.\n")
         return True
 
     def do_exit(self, arg: str) -> bool:
-        """Exit the P2P shell: exit"""
+        """Alias for :meth:`do_quit`.
+
+        :param arg: Ignored command text.
+        :returns: ``True`` to stop the command loop.
+        """
         return self.do_quit(arg)
 
     def do_EOF(self, arg: str) -> bool:
-        """Exit on EOF signal."""
+        """Exit cleanly when the input stream reaches EOF.
+
+        :param arg: Ignored command text.
+        :returns: ``True`` to stop the command loop.
+        """
         del arg
         self.stdout.write("\n")
         return True

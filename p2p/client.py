@@ -16,6 +16,7 @@ from p2p.protocol import ProtocolError, recv_message, send_message
 DEFAULT_CLIENT_TIMEOUT: float = 3.0
 DEFAULT_SEARCH_WORKERS: int = 8
 DEFAULT_DOWNLOAD_WORKERS: int = 4
+DEFAULT_CHUNK_RETRIES: int = 3
 
 
 class ClientError(Exception):
@@ -229,6 +230,16 @@ class P2PClient:
             chunk_hashes=tuple(raw_hashes),
         )
 
+    def _fetch_file_info_with_fallback(self, peers: list[PeerInfo], file_id: str) -> RemoteFileInfo:
+        """Try peers in order until one returns valid FILE_INFO."""
+        last_error: ClientError | None = None
+        for peer in peers:
+            try:
+                return self.fetch_file_info(peer, file_id)
+            except ClientError as exc:
+                last_error = exc
+        raise last_error or ClientError(f"Failed to fetch FILE_INFO for {file_id}")
+
     def fetch_chunk(self, peer: PeerInfo, file_id: str, chunk_index: int) -> bytes:
         """Request raw bytes for a single chunk from a peer."""
         if not file_id:
@@ -291,14 +302,17 @@ class P2PClient:
         file_id: str,
         output_path: Path | None = None,
         max_workers: int = DEFAULT_DOWNLOAD_WORKERS,
+        max_retries: int = DEFAULT_CHUNK_RETRIES,
     ) -> Path:
-        """Download chunks concurrently across multiple peers using a queue and worker threads."""
+        """Download chunks concurrently across peers with retries on failure or hash mismatch."""
         if not peers:
             raise ClientError("No peers available to download from")
         if max_workers <= 0:
             raise ValueError("max_workers must be positive")
+        if max_retries < 0:
+            raise ValueError("max_retries must be non-negative")
 
-        file_info = self.fetch_file_info(peers[0], file_id)
+        file_info = self._fetch_file_info_with_fallback(peers, file_id)
         target_path = (
             Path(output_path)
             if output_path is not None
@@ -317,8 +331,8 @@ class P2PClient:
         for idx in range(file_info.chunk_count):
             work_queue.put(idx)
 
-        write_lock = threading.Lock()
-        error_lock = threading.Lock()
+        attempts: dict[int, int] = {}
+        state_lock = threading.Lock()
         first_error: list[BaseException] = []
 
         def _drain_queue() -> None:
@@ -329,9 +343,16 @@ class P2PClient:
                     return
                 work_queue.task_done()
 
+        def _record_fatal(exc: BaseException) -> None:
+            with state_lock:
+                if not first_error:
+                    first_error.append(exc)
+            _drain_queue()
+            work_queue.task_done()
+
         def _worker(worker_idx: int) -> None:
             while True:
-                with error_lock:
+                with state_lock:
                     if first_error:
                         _drain_queue()
                         return
@@ -341,17 +362,31 @@ class P2PClient:
                 except queue.Empty:
                     return
 
+                with state_lock:
+                    current_attempt = attempts.get(chunk_index, 0)
+
+                assigned_peer = peers[(chunk_index + worker_idx + current_attempt) % len(peers)]
+
                 try:
-                    assigned_peer = peers[(chunk_index + worker_idx) % len(peers)]
                     chunk_data = self.fetch_chunk(assigned_peer, file_info.file_id, chunk_index)
-                    with write_lock:
+                    with state_lock:
                         assembler.write_chunk(chunk_index, chunk_data)
+                except (ClientError, ChunkVerificationError) as exc:
+                    next_attempt = current_attempt + 1
+                    with state_lock:
+                        attempts[chunk_index] = next_attempt
+                        if next_attempt <= max_retries and not first_error:
+                            work_queue.put(chunk_index)
+                            work_queue.task_done()
+                            continue
+                    _record_fatal(
+                        ClientError(
+                            f"Chunk {chunk_index} failed after {next_attempt} attempt(s): {exc}"
+                        )
+                    )
+                    return
                 except BaseException as exc:
-                    with error_lock:
-                        if not first_error:
-                            first_error.append(exc)
-                    _drain_queue()
-                    work_queue.task_done()
+                    _record_fatal(exc)
                     return
 
                 work_queue.task_done()

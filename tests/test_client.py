@@ -1,5 +1,6 @@
 import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -135,6 +136,88 @@ class P2PClientSearchTests(unittest.TestCase):
             finally:
                 server_a.stop()
                 server_b.stop()
+
+    def test_retries_corrupted_chunk_and_succeeds_within_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            shared = root / "shared"
+            downloads = root / "downloads"
+            shared.mkdir()
+
+            payload = b"0123456789abcdef"  # 2 chunks of size 8
+            (shared / "retry_test.bin").write_bytes(payload)
+
+            indexer = Indexer(shared, chunk_size=8)
+            [meta] = indexer.scan()
+
+            server = TCPServer(host="127.0.0.1", port=0, indexer=indexer)
+            _, port = server.start()
+
+            store = PeerStore(ttl=30.0)
+            peer = PeerInfo(peer_id="seeder-1", host="127.0.0.1", tcp_port=port, last_seen=0.0)
+            client = P2PClient(peer_store=store, download_dir=downloads, socket_timeout=1.0)
+
+            original_fetch_chunk = client.fetch_chunk
+            corrupted_once = False
+            corrupt_lock = threading.Lock()
+
+            def _flaky_fetch_chunk(p: PeerInfo, fid: str, idx: int) -> bytes:
+                nonlocal corrupted_once
+                data = original_fetch_chunk(p, fid, idx)
+                with corrupt_lock:
+                    if idx == 1 and not corrupted_once:
+                        corrupted_once = True
+                        return b"XXXXXXXX"
+                return data
+
+            client.fetch_chunk = _flaky_fetch_chunk  # type: ignore[method-assign]
+
+            try:
+                out_path = client.download_file_parallel(
+                    [peer],
+                    meta.file_id,
+                    max_workers=2,
+                    max_retries=2,
+                )
+                self.assertTrue(corrupted_once)
+                self.assertEqual(out_path.read_bytes(), payload)
+            finally:
+                server.stop()
+
+    def test_fails_when_chunk_remains_corrupted_past_retry_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            shared = root / "shared"
+            downloads = root / "downloads"
+            shared.mkdir()
+
+            payload = b"abcdefgh"
+            (shared / "bad_chunk.bin").write_bytes(payload)
+
+            indexer = Indexer(shared, chunk_size=4)
+            [meta] = indexer.scan()
+
+            server = TCPServer(host="127.0.0.1", port=0, indexer=indexer)
+            _, port = server.start()
+
+            store = PeerStore(ttl=30.0)
+            peer = PeerInfo(peer_id="seeder-1", host="127.0.0.1", tcp_port=port, last_seen=0.0)
+            client = P2PClient(peer_store=store, download_dir=downloads, socket_timeout=1.0)
+
+            client.fetch_chunk = lambda p, fid, idx: b"BAD!"  # type: ignore[method-assign]
+
+            try:
+                with self.assertRaises(ClientError):
+                    client.download_file_parallel(
+                        [peer],
+                        meta.file_id,
+                        max_workers=1,
+                        max_retries=1,
+                    )
+                self.assertFalse((downloads / "bad_chunk.bin").exists())
+                self.assertFalse((downloads / "bad_chunk.bin.part").exists())
+            finally:
+                server.stop()
 
 
 if __name__ == "__main__":

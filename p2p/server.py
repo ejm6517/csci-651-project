@@ -1,50 +1,133 @@
 from __future__ import annotations
 
 import socket
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from p2p.protocol import ProtocolError, recv_message, send_message
 
 DEFAULT_SOCKET_TIMEOUT: float = 5.0
+DEFAULT_ACCEPT_TIMEOUT: float = 0.2
+DEFAULT_MAX_WORKERS: int = 16
 
 
-class SingleThreadedTCPServer:
-    """Minimal single-threaded TCP server handling framed messages."""
+class TCPServer:
+    """Multi-threaded TCP server handling framed messages with clean shutdown."""
 
     def __init__(
         self,
         host: str = "127.0.0.1",
         port: int = 0,
+        max_workers: int = DEFAULT_MAX_WORKERS,
         socket_timeout: float = DEFAULT_SOCKET_TIMEOUT,
+        accept_timeout: float = DEFAULT_ACCEPT_TIMEOUT,
     ) -> None:
+        if max_workers <= 0:
+            raise ValueError("max_workers must be positive")
         self.host = host
         self.port = port
+        self.max_workers = max_workers
         self.socket_timeout = socket_timeout
+        self.accept_timeout = accept_timeout
+
         self._sock: socket.socket | None = None
+        self._stop_event = threading.Event()
+        self._loop_thread: threading.Thread | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._active_conns: set[socket.socket] = set()
+        self._conns_lock = threading.Lock()
 
     @property
     def address(self) -> tuple[str, int]:
-        """Return the bound (host, port) tuple after listen() is called."""
+        """Return the bound (host, port) tuple after listen() or start()."""
         if self._sock is None:
             raise RuntimeError("Server socket is not bound")
         addr = self._sock.getsockname()
         return (str(addr[0]), int(addr[1]))
 
-    def listen(self, backlog: int = 16) -> tuple[str, int]:
+    @property
+    def is_running(self) -> bool:
+        """Return True if the accept loop thread is active."""
+        return self._loop_thread is not None and self._loop_thread.is_alive()
+
+    def listen(self, backlog: int = 64) -> tuple[str, int]:
         """Bind and start listening on the configured host and port."""
         if self._sock is not None:
             return self.address
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(self.accept_timeout)
         sock.bind((self.host, self.port))
         sock.listen(backlog)
         self._sock = sock
         return self.address
 
-    def handle_message(self, header: dict[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+    def start(self, backlog: int = 64) -> tuple[str, int]:
+        """Bind socket, start worker pool, and run accept loop in background."""
+        if self.is_running:
+            return self.address
+
+        self._stop_event.clear()
+        addr = self.listen(backlog=backlog)
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="p2p-conn",
+        )
+        self._loop_thread = threading.Thread(
+            target=self._accept_loop,
+            name="p2p-accept",
+            daemon=True,
+        )
+        self._loop_thread.start()
+        return addr
+
+    def _accept_loop(self) -> None:
+        """Accept incoming connections until stop_event is set."""
+        assert self._sock is not None
+        assert self._executor is not None
+
+        while not self._stop_event.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                if self._stop_event.is_set():
+                    break
+                continue
+
+            if self._stop_event.is_set():
+                conn.close()
+                break
+
+            with self._conns_lock:
+                self._active_conns.add(conn)
+
+            try:
+                self._executor.submit(self._run_connection, conn)
+            except RuntimeError:
+                with self._conns_lock:
+                    self._active_conns.discard(conn)
+                conn.close()
+                break
+
+    def _run_connection(self, conn: socket.socket) -> None:
+        """Track connection lifecycle and ensure cleanup on exit."""
+        try:
+            self.handle_connection(conn)
+        finally:
+            with self._conns_lock:
+                self._active_conns.discard(conn)
+
+    def handle_message(
+        self,
+        header: dict[str, Any],
+        payload: bytes,
+    ) -> tuple[dict[str, Any], bytes]:
         """Route a single decoded frame and return (response_header, response_payload)."""
-        del payload  # Unused in PING/PONG skeleton
+        del payload  # Unused in PING/PONG stage
         msg_type = header.get("type")
 
         if msg_type == "PING":
@@ -56,17 +139,19 @@ class SingleThreadedTCPServer:
         }, b""
 
     def handle_connection(self, conn: socket.socket) -> None:
-        """Process framed messages on a single connection until client EOF."""
+        """Process framed messages on a single connection until EOF or stop."""
         conn.settimeout(self.socket_timeout)
         try:
-            while True:
+            while not self._stop_event.is_set():
                 try:
                     header, payload = recv_message(conn)
+                except TimeoutError:
+                    continue
                 except ProtocolError as exc:
-                    # EOF after zero bytes indicates normal client disconnect; otherwise report error.
                     if "Unexpected EOF" in str(exc) and "(0/" in str(exc):
                         break
-                    send_message(conn, {"type": "ERROR", "error": str(exc)}, b"")
+                    if not self._stop_event.is_set():
+                        send_message(conn, {"type": "ERROR", "error": str(exc)}, b"")
                     break
 
                 resp_header, resp_payload = self.handle_message(header, payload)
@@ -76,17 +161,35 @@ class SingleThreadedTCPServer:
         finally:
             conn.close()
 
-    def serve_once(self) -> None:
-        """Accept and serve one client connection synchronously."""
-        if self._sock is None:
-            self.listen()
-        assert self._sock is not None
+    def stop(self, timeout: float = 3.0) -> None:
+        """Signal shutdown, close sockets, and wait for worker threads to finish."""
+        self._stop_event.set()
 
-        conn, _ = self._sock.accept()
-        self.handle_connection(conn)
-
-    def close(self) -> None:
-        """Close the listening socket if open."""
         if self._sock is not None:
-            self._sock.close()
+            try:
+                self._sock.close()
+            except OSError:
+                pass
             self._sock = None
+
+        with self._conns_lock:
+            open_conns = list(self._active_conns)
+            self._active_conns.clear()
+
+        for conn in open_conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+        if self._loop_thread is not None and self._loop_thread.is_alive():
+            self._loop_thread.join(timeout=timeout)
+        self._loop_thread = None
+
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None

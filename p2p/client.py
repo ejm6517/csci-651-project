@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import queue
 import socket
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +15,7 @@ from p2p.protocol import ProtocolError, recv_message, send_message
 
 DEFAULT_CLIENT_TIMEOUT: float = 3.0
 DEFAULT_SEARCH_WORKERS: int = 8
+DEFAULT_DOWNLOAD_WORKERS: int = 4
 
 
 class ClientError(Exception):
@@ -281,3 +284,98 @@ class P2PClient:
         except (ClientError, ChunkVerificationError, FileIntegrityError, ValueError) as exc:
             assembler.abort()
             raise ClientError(f"Download failed for {file_id}: {exc}") from exc
+
+    def download_file_parallel(
+        self,
+        peers: list[PeerInfo],
+        file_id: str,
+        output_path: Path | None = None,
+        max_workers: int = DEFAULT_DOWNLOAD_WORKERS,
+    ) -> Path:
+        """Download chunks concurrently across multiple peers using a queue and worker threads."""
+        if not peers:
+            raise ClientError("No peers available to download from")
+        if max_workers <= 0:
+            raise ValueError("max_workers must be positive")
+
+        file_info = self.fetch_file_info(peers[0], file_id)
+        target_path = (
+            Path(output_path)
+            if output_path is not None
+            else self.download_dir / file_info.filename
+        )
+
+        assembler = ChunkAssembler(
+            output_path=target_path,
+            total_size=file_info.size,
+            chunk_hashes=list(file_info.chunk_hashes),
+            expected_file_hash=file_info.file_id,
+            chunk_size=file_info.chunk_size,
+        )
+
+        work_queue: queue.Queue[int] = queue.Queue()
+        for idx in range(file_info.chunk_count):
+            work_queue.put(idx)
+
+        write_lock = threading.Lock()
+        error_lock = threading.Lock()
+        first_error: list[BaseException] = []
+
+        def _drain_queue() -> None:
+            while True:
+                try:
+                    work_queue.get_nowait()
+                except queue.Empty:
+                    return
+                work_queue.task_done()
+
+        def _worker(worker_idx: int) -> None:
+            while True:
+                with error_lock:
+                    if first_error:
+                        _drain_queue()
+                        return
+
+                try:
+                    chunk_index = work_queue.get_nowait()
+                except queue.Empty:
+                    return
+
+                try:
+                    assigned_peer = peers[(chunk_index + worker_idx) % len(peers)]
+                    chunk_data = self.fetch_chunk(assigned_peer, file_info.file_id, chunk_index)
+                    with write_lock:
+                        assembler.write_chunk(chunk_index, chunk_data)
+                except BaseException as exc:
+                    with error_lock:
+                        if not first_error:
+                            first_error.append(exc)
+                    _drain_queue()
+                    work_queue.task_done()
+                    return
+
+                work_queue.task_done()
+
+        worker_count = min(max_workers, max(1, file_info.chunk_count))
+        try:
+            threads = [
+                threading.Thread(
+                    target=_worker,
+                    args=(i,),
+                    name=f"p2p-dl-{i}",
+                    daemon=True,
+                )
+                for i in range(worker_count)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            if first_error:
+                raise first_error[0]
+
+            return assembler.finalize()
+        except (ClientError, ChunkVerificationError, FileIntegrityError, ValueError) as exc:
+            assembler.abort()
+            raise ClientError(f"Parallel download failed for {file_id}: {exc}") from exc

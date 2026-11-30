@@ -95,6 +95,47 @@ class P2PClientSearchTests(unittest.TestCase):
             finally:
                 server.stop()
 
+    def test_download_file_parallel_across_multiple_peers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            shared_a = root / "shared_a"
+            shared_b = root / "shared_b"
+            downloads = root / "downloads"
+            shared_a.mkdir()
+            shared_b.mkdir()
+
+            payload = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!"
+            (shared_a / "archive.bin").write_bytes(payload)
+            (shared_b / "archive.bin").write_bytes(payload)
+
+            indexer_a = Indexer(shared_a, chunk_size=8)
+            indexer_b = Indexer(shared_b, chunk_size=8)
+            [meta_a] = indexer_a.scan()
+            indexer_b.scan()
+
+            server_a = TCPServer(host="127.0.0.1", port=0, indexer=indexer_a)
+            server_b = TCPServer(host="127.0.0.1", port=0, indexer=indexer_b)
+            _, port_a = server_a.start()
+            _, port_b = server_b.start()
+
+            store = PeerStore(ttl=30.0)
+            peers = [
+                PeerInfo(peer_id="seeder-a", host="127.0.0.1", tcp_port=port_a, last_seen=0.0),
+                PeerInfo(peer_id="seeder-b", host="127.0.0.1", tcp_port=port_b, last_seen=0.0),
+            ]
+            client = P2PClient(peer_store=store, download_dir=downloads, socket_timeout=1.0)
+
+            try:
+                out_path = client.download_file_parallel(peers, meta_a.file_id, max_workers=4)
+                self.assertEqual(out_path, downloads / "archive.bin")
+                self.assertEqual(out_path.read_bytes(), payload)
+
+                with self.assertRaises(ClientError):
+                    client.download_file_parallel([], meta_a.file_id)
+            finally:
+                server_a.stop()
+                server_b.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,6 +111,53 @@ class TCPServerTests(unittest.TestCase):
                 client.close()
                 server.stop()
 
+    def test_get_chunk_valid_and_invalid_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shared = Path(tmpdir) / "shared"
+            shared.mkdir()
+            payload = b"abcdefghij"  # 10 bytes -> 3 chunks at chunk_size=4
+            file_path = shared / "blob.bin"
+            file_path.write_bytes(payload)
+
+            indexer = Indexer(shared, chunk_size=4)
+            [meta] = indexer.scan()
+
+            server = TCPServer(host="127.0.0.1", port=0, indexer=indexer)
+            host, port = server.start()
+
+            client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                client.connect((host, port))
+
+                send_message(
+                    client,
+                    {"type": "GET_CHUNK", "file_id": meta.file_id, "chunk_index": 2},
+                )
+                resp_header, resp_payload = recv_message(client)
+                self.assertEqual(resp_header["type"], "CHUNK_DATA")
+                self.assertEqual(resp_header["chunk_index"], 2)
+                self.assertEqual(resp_payload, b"ij")
+
+                # Out-of-range chunk index returns ERROR.
+                send_message(
+                    client,
+                    {"type": "GET_CHUNK", "file_id": meta.file_id, "chunk_index": 5},
+                )
+                err_header, err_payload = recv_message(client)
+                self.assertEqual(err_header["type"], "ERROR")
+                self.assertEqual(err_payload, b"")
+
+                # Unknown file_id returns ERROR.
+                send_message(
+                    client,
+                    {"type": "GET_CHUNK", "file_id": "deadbeef", "chunk_index": 0},
+                )
+                err2_header, _ = recv_message(client)
+                self.assertEqual(err2_header["type"], "ERROR")
+            finally:
+                client.close()
+                server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

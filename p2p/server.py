@@ -5,6 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from p2p.chunker import read_chunk
 from p2p.indexer import Indexer
 from p2p.protocol import ProtocolError, recv_message, send_message
 
@@ -156,6 +157,39 @@ class TCPServer:
             "file": meta.to_info(),
         }, b""
 
+    def _handle_get_chunk(self, header: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+        if self.indexer is None:
+            return {"type": "ERROR", "error": "Indexer not configured"}, b""
+
+        file_id = header.get("file_id")
+        if not isinstance(file_id, str) or not file_id:
+            return {"type": "ERROR", "error": "Field 'file_id' must be a non-empty string"}, b""
+
+        chunk_index = header.get("chunk_index")
+        if not isinstance(chunk_index, int) or isinstance(chunk_index, bool):
+            return {"type": "ERROR", "error": "Field 'chunk_index' must be an integer"}, b""
+
+        meta = self.indexer.get_by_id(file_id)
+        if meta is None:
+            return {"type": "ERROR", "error": f"Unknown file_id: {file_id}"}, b""
+
+        if chunk_index < 0 or chunk_index >= meta.chunk_count:
+            return {
+                "type": "ERROR",
+                "error": f"chunk_index {chunk_index} out of range [0, {meta.chunk_count})",
+            }, b""
+
+        try:
+            chunk_bytes = read_chunk(meta.path, chunk_index, meta.chunk_size)
+        except (OSError, IndexError, ValueError) as exc:
+            return {"type": "ERROR", "error": f"Failed to read chunk: {exc}"}, b""
+
+        return {
+            "type": "CHUNK_DATA",
+            "file_id": file_id,
+            "chunk_index": chunk_index,
+        }, chunk_bytes
+
     def handle_message(
         self,
         header: dict[str, Any],
@@ -171,6 +205,8 @@ class TCPServer:
             return self._handle_search(header)
         if msg_type == "FILE_INFO":
             return self._handle_file_info(header)
+        if msg_type == "GET_CHUNK":
+            return self._handle_get_chunk(header)
 
         return {
             "type": "ERROR",

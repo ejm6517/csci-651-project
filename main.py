@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import argparse
+import sys
+import uuid
+from pathlib import Path
+from typing import Sequence
+
+from p2p.cli import P2PShell
+from p2p.client import P2PClient
+from p2p.config import (
+    CHUNK_SIZE,
+    DEFAULT_DOWNLOAD_DIR,
+    DEFAULT_SHARED_DIR,
+)
+from p2p.discovery import (
+    DEFAULT_BROADCAST_INTERVAL,
+    DEFAULT_DISCOVERY_PORT,
+    UDPDiscoveryService,
+)
+from p2p.indexer import Indexer
+from p2p.peer_store import DEFAULT_PEER_TTL, PeerStore
+from p2p.server import DEFAULT_MAX_WORKERS, TCPServer
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments for a P2P file-sharing node."""
+    parser = argparse.ArgumentParser(
+        prog="main.py",
+        description="Run a peer-to-peer file-sharing node.",
+    )
+    parser.add_argument(
+        "--peer-id",
+        default=f"peer-{uuid.uuid4().hex[:8]}",
+        help="Unique identifier for this peer (default: generated).",
+    )
+    parser.add_argument(
+        "--host",
+        default="0.0.0.0",
+        help="Host interface for the TCP server to bind (default: 0.0.0.0).",
+    )
+    parser.add_argument(
+        "--tcp-port",
+        type=int,
+        default=0,
+        help="TCP port for peer search/info/chunk requests (0 for ephemeral).",
+    )
+    parser.add_argument(
+        "--discovery-port",
+        type=int,
+        default=DEFAULT_DISCOVERY_PORT,
+        help=f"UDP port for peer announcements (default: {DEFAULT_DISCOVERY_PORT}).",
+    )
+    parser.add_argument(
+        "--broadcast-addr",
+        default="255.255.255.255",
+        help="UDP broadcast/target address for announcements (default: 255.255.255.255).",
+    )
+    parser.add_argument(
+        "--broadcast-interval",
+        type=float,
+        default=DEFAULT_BROADCAST_INTERVAL,
+        help=f"Seconds between UDP announcements (default: {DEFAULT_BROADCAST_INTERVAL}).",
+    )
+    parser.add_argument(
+        "--peer-ttl",
+        type=float,
+        default=DEFAULT_PEER_TTL,
+        help=f"Seconds before an unseen peer expires (default: {DEFAULT_PEER_TTL}).",
+    )
+    parser.add_argument(
+        "--shared-dir",
+        type=Path,
+        default=DEFAULT_SHARED_DIR,
+        help=f"Directory of local files to share (default: {DEFAULT_SHARED_DIR}).",
+    )
+    parser.add_argument(
+        "--download-dir",
+        type=Path,
+        default=DEFAULT_DOWNLOAD_DIR,
+        help=f"Directory for downloaded files (default: {DEFAULT_DOWNLOAD_DIR}).",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=CHUNK_SIZE,
+        help=f"Chunk size in bytes (default: {CHUNK_SIZE}).",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=DEFAULT_MAX_WORKERS,
+        help=f"Maximum TCP server worker threads (default: {DEFAULT_MAX_WORKERS}).",
+    )
+    return parser.parse_args(argv)
+
+
+def run_node(args: argparse.Namespace) -> int:
+    """Start node services, run the interactive shell, and shut down cleanly."""
+    shared_dir = Path(args.shared_dir)
+    download_dir = Path(args.download_dir)
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    download_dir.mkdir(parents=True, exist_ok=True)
+
+    indexer = Indexer(shared_dir=shared_dir, chunk_size=args.chunk_size)
+    indexer.scan()
+
+    peer_store = PeerStore(ttl=args.peer_ttl)
+    server = TCPServer(
+        host=args.host,
+        port=args.tcp_port,
+        indexer=indexer,
+        max_workers=args.max_workers,
+    )
+    _, bound_tcp_port = server.start()
+
+    discovery = UDPDiscoveryService(
+        peer_id=args.peer_id,
+        tcp_port=bound_tcp_port,
+        peer_store=peer_store,
+        discovery_port=args.discovery_port,
+        broadcast_address=args.broadcast_addr,
+        broadcast_interval=args.broadcast_interval,
+    )
+    discovery.start()
+
+    client = P2PClient(peer_store=peer_store, download_dir=download_dir)
+    shell = P2PShell(
+        peer_id=args.peer_id,
+        indexer=indexer,
+        peer_store=peer_store,
+        client=client,
+    )
+
+    try:
+        shell.run()
+    finally:
+        discovery.stop()
+        server.stop()
+
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point."""
+    args = parse_args(argv)
+    return run_node(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

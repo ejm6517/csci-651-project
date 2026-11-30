@@ -5,6 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from p2p.indexer import Indexer
 from p2p.protocol import ProtocolError, recv_message, send_message
 
 DEFAULT_SOCKET_TIMEOUT: float = 5.0
@@ -19,6 +20,7 @@ class TCPServer:
         self,
         host: str = "127.0.0.1",
         port: int = 0,
+        indexer: Indexer | None = None,
         max_workers: int = DEFAULT_MAX_WORKERS,
         socket_timeout: float = DEFAULT_SOCKET_TIMEOUT,
         accept_timeout: float = DEFAULT_ACCEPT_TIMEOUT,
@@ -27,6 +29,7 @@ class TCPServer:
             raise ValueError("max_workers must be positive")
         self.host = host
         self.port = port
+        self.indexer = indexer
         self.max_workers = max_workers
         self.socket_timeout = socket_timeout
         self.accept_timeout = accept_timeout
@@ -121,17 +124,53 @@ class TCPServer:
             with self._conns_lock:
                 self._active_conns.discard(conn)
 
+    def _handle_search(self, header: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+        if self.indexer is None:
+            return {"type": "ERROR", "error": "Indexer not configured"}, b""
+
+        raw_query = header.get("query", "")
+        if not isinstance(raw_query, str):
+            return {"type": "ERROR", "error": "Field 'query' must be a string"}, b""
+
+        matches = self.indexer.search(raw_query)
+        return {
+            "type": "SEARCH_RESULTS",
+            "query": raw_query,
+            "results": [meta.to_summary() for meta in matches],
+        }, b""
+
+    def _handle_file_info(self, header: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+        if self.indexer is None:
+            return {"type": "ERROR", "error": "Indexer not configured"}, b""
+
+        file_id = header.get("file_id")
+        if not isinstance(file_id, str) or not file_id:
+            return {"type": "ERROR", "error": "Field 'file_id' must be a non-empty string"}, b""
+
+        meta = self.indexer.get_by_id(file_id)
+        if meta is None:
+            return {"type": "ERROR", "error": f"Unknown file_id: {file_id}"}, b""
+
+        return {
+            "type": "FILE_INFO_RESPONSE",
+            "file": meta.to_info(),
+        }, b""
+
     def handle_message(
         self,
         header: dict[str, Any],
         payload: bytes,
     ) -> tuple[dict[str, Any], bytes]:
         """Route a single decoded frame and return (response_header, response_payload)."""
-        del payload  # Unused in PING/PONG stage
+        del payload
         msg_type = header.get("type")
 
         if msg_type == "PING":
             return {"type": "PONG"}, b""
+        if msg_type == "SEARCH":
+            return self._handle_search(header)
+        if msg_type == "FILE_INFO":
+            return self._handle_file_info(header)
 
         return {
             "type": "ERROR",

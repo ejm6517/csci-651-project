@@ -1,0 +1,69 @@
+import socket
+import tempfile
+import unittest
+from pathlib import Path
+
+from p2p.client import P2PClient
+from p2p.indexer import Indexer
+from p2p.peer_store import PeerStore
+from p2p.server import TCPServer
+
+
+def _free_local_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+class P2PClientSearchTests(unittest.TestCase):
+    def test_concurrent_search_aggregates_duplicate_files_and_skips_dead_peer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            shared_a = root / "shared_a"
+            shared_b = root / "shared_b"
+            shared_a.mkdir()
+            shared_b.mkdir()
+
+            common_content = b"shared-dataset-bytes-0123456789"
+            (shared_a / "dataset.csv").write_bytes(common_content)
+            (shared_b / "dataset_copy.csv").write_bytes(common_content)
+            (shared_b / "only_on_b.txt").write_bytes(b"unique-file")
+
+            indexer_a = Indexer(shared_a, chunk_size=8)
+            indexer_b = Indexer(shared_b, chunk_size=8)
+            indexer_a.scan()
+            indexer_b.scan()
+
+            server_a = TCPServer(host="127.0.0.1", port=0, indexer=indexer_a)
+            server_b = TCPServer(host="127.0.0.1", port=0, indexer=indexer_b)
+            _, port_a = server_a.start()
+            _, port_b = server_b.start()
+            dead_port = _free_local_port()
+
+            store = PeerStore(ttl=30.0)
+            store.upsert("peer-a", "127.0.0.1", port_a)
+            store.upsert("peer-b", "127.0.0.1", port_b)
+            store.upsert("peer-dead", "127.0.0.1", dead_port)
+
+            client = P2PClient(peer_store=store, socket_timeout=0.5, max_workers=4)
+            try:
+                results = client.search("dataset")
+                self.assertEqual(len(results), 1)
+                match = results[0]
+                self.assertEqual(match.size, len(common_content))
+                peer_ids = sorted(p.peer_id for p in match.peers)
+                self.assertEqual(peer_ids, ["peer-a", "peer-b"])
+
+                all_results = client.search("")
+                by_id = {r.file_id: r for r in all_results}
+                self.assertEqual(len(by_id), 2)
+            finally:
+                server_a.stop()
+                server_b.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

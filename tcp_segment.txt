@@ -1,0 +1,4 @@
++-----------------------+-----------------------+--------------------+------------------+
+| 4-byte header length  | 4-byte payload length | UTF-8 JSON header  | Binary payload   |
+| (big-endian uint32)   | (big-endian uint32)   | header_len bytes   | payload_len bytes|
++-----------------------+-----------------------+--------------------+------------------+

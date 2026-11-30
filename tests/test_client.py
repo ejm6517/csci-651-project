@@ -3,9 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from p2p.client import P2PClient
+from p2p.client import ClientError, P2PClient
 from p2p.indexer import Indexer
-from p2p.peer_store import PeerStore
+from p2p.peer_store import PeerInfo, PeerStore
 from p2p.server import TCPServer
 
 
@@ -63,6 +63,37 @@ class P2PClientSearchTests(unittest.TestCase):
             finally:
                 server_a.stop()
                 server_b.stop()
+
+    def test_download_file_sequential_verifies_and_writes_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            shared = root / "shared"
+            downloads = root / "downloads"
+            shared.mkdir()
+
+            original_data = b"The quick brown fox jumps over the lazy dog 0123456789!"
+            source_file = shared / "pangram.txt"
+            source_file.write_bytes(original_data)
+
+            indexer = Indexer(shared, chunk_size=10)
+            [meta] = indexer.scan()
+
+            server = TCPServer(host="127.0.0.1", port=0, indexer=indexer)
+            _, port = server.start()
+
+            store = PeerStore(ttl=30.0)
+            peer = PeerInfo(peer_id="seeder-1", host="127.0.0.1", tcp_port=port, last_seen=0.0)
+            client = P2PClient(peer_store=store, download_dir=downloads, socket_timeout=1.0)
+
+            try:
+                downloaded_path = client.download_file_sequential(peer, meta.file_id)
+                self.assertEqual(downloaded_path, downloads / "pangram.txt")
+                self.assertEqual(downloaded_path.read_bytes(), original_data)
+
+                with self.assertRaises(ClientError):
+                    client.download_file_sequential(peer, "nonexistent-file-id")
+            finally:
+                server.stop()
 
 
 if __name__ == "__main__":

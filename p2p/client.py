@@ -3,8 +3,11 @@ from __future__ import annotations
 import socket
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from p2p.chunker import ChunkAssembler, ChunkVerificationError, FileIntegrityError
+from p2p.config import CHUNK_SIZE, DEFAULT_DOWNLOAD_DIR
 from p2p.peer_store import PeerInfo, PeerStore
 from p2p.protocol import ProtocolError, recv_message, send_message
 
@@ -28,12 +31,25 @@ class SearchResult:
     peers: list[PeerInfo] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class RemoteFileInfo:
+    """Metadata and chunk hashes retrieved from a remote peer."""
+
+    file_id: str
+    filename: str
+    size: int
+    chunk_size: int
+    chunk_count: int
+    chunk_hashes: tuple[str, ...]
+
+
 class P2PClient:
-    """Client for querying remote peers over TCP."""
+    """Client for querying and downloading files from remote peers over TCP."""
 
     def __init__(
         self,
         peer_store: PeerStore,
+        download_dir: Path = DEFAULT_DOWNLOAD_DIR,
         socket_timeout: float = DEFAULT_CLIENT_TIMEOUT,
         max_workers: int = DEFAULT_SEARCH_WORKERS,
     ) -> None:
@@ -42,6 +58,7 @@ class P2PClient:
         if max_workers <= 0:
             raise ValueError("max_workers must be positive")
         self.peer_store = peer_store
+        self.download_dir = Path(download_dir)
         self.socket_timeout = socket_timeout
         self.max_workers = max_workers
 
@@ -128,7 +145,6 @@ class P2PClient:
                 try:
                     items = future.result()
                 except ClientError:
-                    # Skip unresponsive or failing peers without aborting other peers.
                     continue
 
                 for item in items:
@@ -151,3 +167,117 @@ class P2PClient:
                             existing.peers.append(peer)
 
         return list(aggregated.values())
+
+    def fetch_file_info(self, peer: PeerInfo, file_id: str) -> RemoteFileInfo:
+        """Request file metadata and chunk hashes for file_id from a peer."""
+        if not file_id:
+            raise ValueError("file_id must be non-empty")
+
+        resp_header, _ = self.send_request(
+            peer,
+            {"type": "FILE_INFO", "file_id": file_id},
+        )
+        if resp_header.get("type") != "FILE_INFO_RESPONSE":
+            raise ClientError(
+                f"Unexpected FILE_INFO response {resp_header.get('type')!r} from {peer.peer_id}"
+            )
+
+        info = resp_header.get("file")
+        if not isinstance(info, dict):
+            raise ClientError(f"Malformed 'file' payload in FILE_INFO_RESPONSE from {peer.peer_id}")
+
+        resp_file_id = info.get("file_id")
+        filename = info.get("filename")
+        size = info.get("size")
+        chunk_size = info.get("chunk_size", CHUNK_SIZE)
+        chunk_count = info.get("chunk_count")
+        raw_hashes = info.get("chunk_hashes")
+
+        if (
+            not isinstance(resp_file_id, str)
+            or not resp_file_id
+            or not isinstance(filename, str)
+            or not filename
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or size < 0
+            or not isinstance(chunk_size, int)
+            or isinstance(chunk_size, bool)
+            or chunk_size <= 0
+            or not isinstance(chunk_count, int)
+            or isinstance(chunk_count, bool)
+            or chunk_count < 0
+            or not isinstance(raw_hashes, list)
+            or len(raw_hashes) != chunk_count
+            or not all(isinstance(h, str) and h for h in raw_hashes)
+        ):
+            raise ClientError(f"Invalid FILE_INFO fields from {peer.peer_id}")
+
+        safe_name = Path(filename).name
+        if not safe_name:
+            raise ClientError(f"Invalid filename {filename!r} from {peer.peer_id}")
+
+        return RemoteFileInfo(
+            file_id=resp_file_id,
+            filename=safe_name,
+            size=size,
+            chunk_size=chunk_size,
+            chunk_count=chunk_count,
+            chunk_hashes=tuple(raw_hashes),
+        )
+
+    def fetch_chunk(self, peer: PeerInfo, file_id: str, chunk_index: int) -> bytes:
+        """Request raw bytes for a single chunk from a peer."""
+        if not file_id:
+            raise ValueError("file_id must be non-empty")
+        if chunk_index < 0:
+            raise ValueError("chunk_index cannot be negative")
+
+        resp_header, resp_payload = self.send_request(
+            peer,
+            {
+                "type": "GET_CHUNK",
+                "file_id": file_id,
+                "chunk_index": chunk_index,
+            },
+        )
+        if resp_header.get("type") != "CHUNK_DATA":
+            raise ClientError(
+                f"Unexpected chunk response {resp_header.get('type')!r} from {peer.peer_id}"
+            )
+        if resp_header.get("file_id") != file_id or resp_header.get("chunk_index") != chunk_index:
+            raise ClientError(
+                f"Mismatched CHUNK_DATA metadata from {peer.peer_id}: {resp_header}"
+            )
+        return resp_payload
+
+    def download_file_sequential(
+        self,
+        peer: PeerInfo,
+        file_id: str,
+        output_path: Path | None = None,
+    ) -> Path:
+        """Download all chunks of file_id sequentially from peer and verify integrity."""
+        file_info = self.fetch_file_info(peer, file_id)
+        target_path = (
+            Path(output_path)
+            if output_path is not None
+            else self.download_dir / file_info.filename
+        )
+
+        assembler = ChunkAssembler(
+            output_path=target_path,
+            total_size=file_info.size,
+            chunk_hashes=list(file_info.chunk_hashes),
+            expected_file_hash=file_info.file_id,
+            chunk_size=file_info.chunk_size,
+        )
+
+        try:
+            for chunk_index in range(file_info.chunk_count):
+                chunk_data = self.fetch_chunk(peer, file_info.file_id, chunk_index)
+                assembler.write_chunk(chunk_index, chunk_data)
+            return assembler.finalize()
+        except (ClientError, ChunkVerificationError, FileIntegrityError, ValueError) as exc:
+            assembler.abort()
+            raise ClientError(f"Download failed for {file_id}: {exc}") from exc

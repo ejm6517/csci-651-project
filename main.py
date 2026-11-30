@@ -40,6 +40,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Host interface for the TCP server to bind (default: 0.0.0.0).",
     )
     parser.add_argument(
+        "--advertise-host",
+        default=None,
+        help=(
+            "IPv4 address peers should connect to. Defaults to the TCP bind address "
+            "when specific, otherwise the UDP announcement's source address."
+        ),
+    )
+    parser.add_argument(
         "--tcp-port",
         type=int,
         default=0,
@@ -112,11 +120,15 @@ def run_node(args: argparse.Namespace) -> int:
         indexer=indexer,
         max_workers=args.max_workers,
     )
-    _, bound_tcp_port = server.start()
+    bound_tcp_host, bound_tcp_port = server.start()
+    advertised_host = args.advertise_host
+    if advertised_host is None and bound_tcp_host != "0.0.0.0":
+        advertised_host = bound_tcp_host
 
     discovery = UDPDiscoveryService(
         peer_id=args.peer_id,
         tcp_port=bound_tcp_port,
+        advertised_host=advertised_host,
         peer_store=peer_store,
         discovery_port=args.discovery_port,
         broadcast_address=args.broadcast_addr,

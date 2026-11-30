@@ -14,7 +14,9 @@ class MainEntryPointTests(unittest.TestCase):
                 "--peer-id",
                 "node-1",
                 "--host",
-                "127.0.0.1",
+                "127.0.0.2",
+                "--advertise-host",
+                "127.0.0.3",
                 "--tcp-port",
                 "0",
                 "--discovery-port",
@@ -28,12 +30,52 @@ class MainEntryPointTests(unittest.TestCase):
             ]
         )
         self.assertEqual(args.peer_id, "node-1")
-        self.assertEqual(args.host, "127.0.0.1")
+        self.assertEqual(args.host, "127.0.0.2")
+        self.assertEqual(args.advertise_host, "127.0.0.3")
         self.assertEqual(args.tcp_port, 0)
         self.assertEqual(args.discovery_port, 0)
         self.assertEqual(args.broadcast_addr, "127.0.0.1")
         self.assertEqual(args.shared_dir, Path("/tmp/share"))
         self.assertEqual(args.download_dir, Path("/tmp/dl"))
+
+    def test_run_node_selects_advertised_host(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            shared = root / "shared"
+            downloads = root / "downloads"
+            shared.mkdir()
+
+            cases = (
+                ("127.0.0.2", None, "127.0.0.2"),
+                ("0.0.0.0", "127.0.0.3", "127.0.0.3"),
+                ("0.0.0.0", None, None),
+            )
+            for bind_host, configured_host, expected_host in cases:
+                with self.subTest(bind_host=bind_host, configured_host=configured_host):
+                    argv = [
+                        "--host",
+                        bind_host,
+                        "--shared-dir",
+                        str(shared),
+                        "--download-dir",
+                        str(downloads),
+                    ]
+                    if configured_host is not None:
+                        argv.extend(["--advertise-host", configured_host])
+                    args = app_main.parse_args(argv)
+
+                    with (
+                        patch("main.TCPServer") as server_cls,
+                        patch("main.UDPDiscoveryService") as discovery_cls,
+                        patch("main.P2PShell"),
+                    ):
+                        server_cls.return_value.start.return_value = (bind_host, 43210)
+                        app_main.run_node(args)
+
+                    self.assertEqual(
+                        discovery_cls.call_args.kwargs["advertised_host"],
+                        expected_host,
+                    )
 
     def test_run_node_starts_runs_shell_and_stops_services(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

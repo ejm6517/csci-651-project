@@ -65,9 +65,9 @@ class EndToEndSwarmTests(unittest.TestCase):
             store_b = PeerStore(ttl=10.0)
             store_c = PeerStore(ttl=10.0)
 
-            server_a = TCPServer(host="127.0.0.1", port=0, indexer=indexer_a, max_workers=8)
-            server_b = TCPServer(host="127.0.0.1", port=0, indexer=indexer_b, max_workers=8)
-            server_c = TCPServer(host="127.0.0.1", port=0, indexer=indexer_c, max_workers=8)
+            server_a = TCPServer(host="127.0.0.2", port=0, indexer=indexer_a, max_workers=8)
+            server_b = TCPServer(host="127.0.0.3", port=0, indexer=indexer_b, max_workers=8)
+            server_c = TCPServer(host="127.0.0.4", port=0, indexer=indexer_c, max_workers=8)
 
             _, tcp_port_a = server_a.start()
             _, tcp_port_b = server_b.start()
@@ -83,6 +83,7 @@ class EndToEndSwarmTests(unittest.TestCase):
                 broadcast_address="127.0.0.1",
                 broadcast_interval=60.0,
                 poll_timeout=0.05,
+                advertised_host="127.0.0.2",
             )
             disc_b = UDPDiscoveryService(
                 peer_id="peer-b",
@@ -92,6 +93,7 @@ class EndToEndSwarmTests(unittest.TestCase):
                 broadcast_address="127.0.0.1",
                 broadcast_interval=60.0,
                 poll_timeout=0.05,
+                advertised_host="127.0.0.3",
             )
             disc_c = UDPDiscoveryService(
                 peer_id="peer-c",
@@ -101,6 +103,7 @@ class EndToEndSwarmTests(unittest.TestCase):
                 broadcast_address="127.0.0.1",
                 broadcast_interval=60.0,
                 poll_timeout=0.05,
+                advertised_host="127.0.0.4",
             )
 
             client_c = P2PClient(
@@ -139,15 +142,15 @@ class EndToEndSwarmTests(unittest.TestCase):
                 sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
                     sender.sendto(
-                        encode_announcement("peer-a", tcp_port_a),
+                        encode_announcement("peer-a", tcp_port_a, "127.0.0.2"),
                         ("127.0.0.1", udp_port_c),
                     )
                     sender.sendto(
-                        encode_announcement("peer-b", tcp_port_b),
+                        encode_announcement("peer-b", tcp_port_b, "127.0.0.3"),
                         ("127.0.0.1", udp_port_c),
                     )
                     sender.sendto(
-                        encode_announcement("peer-c", tcp_port_c),
+                        encode_announcement("peer-c", tcp_port_c, "127.0.0.4"),
                         ("127.0.0.1", udp_port_c),
                     )
                 finally:
@@ -160,6 +163,10 @@ class EndToEndSwarmTests(unittest.TestCase):
                     timeout=3.0,
                 )
                 self.assertTrue(discovered)
+                self.assertEqual(
+                    {p.peer_id: p.host for p in store_c.list_peers(prune=False)},
+                    {"peer-a": "127.0.0.2", "peer-b": "127.0.0.3"},
+                )
                 self.assertNotIn(
                     "peer-c",
                     {p.peer_id for p in store_c.list_peers(prune=False)},

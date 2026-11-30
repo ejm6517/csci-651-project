@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import socket
 import threading
-from typing import Any
+from typing import Any, Literal, overload
 
 from p2p.peer_store import PeerStore
 
@@ -13,7 +14,22 @@ DEFAULT_POLL_TIMEOUT: float = 0.2
 MAX_DATAGRAM_BYTES: int = 4096
 
 
-def encode_announcement(peer_id: str, tcp_port: int) -> bytes:
+def _normalize_advertised_host(host: str) -> str:
+    """Validate and normalize a concrete IPv4 address for TCP connections."""
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("advertised_host must be a valid IPv4 address") from exc
+    if address.is_unspecified:
+        raise ValueError("advertised_host cannot be the unspecified address")
+    return str(address)
+
+
+def encode_announcement(
+    peer_id: str,
+    tcp_port: int,
+    host: str | None = None,
+) -> bytes:
     """Encode a UDP peer discovery announcement as UTF-8 JSON bytes."""
     if not peer_id:
         raise ValueError("peer_id must be non-empty")
@@ -25,11 +41,33 @@ def encode_announcement(peer_id: str, tcp_port: int) -> bytes:
         "peer_id": peer_id,
         "tcp_port": tcp_port,
     }
+    if host is not None:
+        payload["host"] = _normalize_advertised_host(host)
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
-def decode_announcement(data: bytes) -> tuple[str, int] | None:
-    """Decode and validate an announcement payload, returning (peer_id, tcp_port) or None."""
+@overload
+def decode_announcement(
+    data: bytes,
+    *,
+    include_host: Literal[False] = False,
+) -> tuple[str, int] | None: ...
+
+
+@overload
+def decode_announcement(
+    data: bytes,
+    *,
+    include_host: Literal[True],
+) -> tuple[str, int, str | None] | None: ...
+
+
+def decode_announcement(
+    data: bytes,
+    *,
+    include_host: bool = False,
+) -> tuple[str, int] | tuple[str, int, str | None] | None:
+    """Decode an announcement, optionally returning its advertised host."""
     try:
         decoded: Any = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -49,6 +87,19 @@ def decode_announcement(data: bytes) -> tuple[str, int] | None:
     if tcp_port <= 0 or tcp_port > 65535:
         return None
 
+    raw_host = decoded.get("host")
+    if raw_host is None:
+        host = None
+    elif isinstance(raw_host, str):
+        try:
+            host = _normalize_advertised_host(raw_host)
+        except ValueError:
+            return None
+    else:
+        return None
+
+    if include_host:
+        return peer_id, tcp_port, host
     return peer_id, tcp_port
 
 
@@ -64,6 +115,7 @@ class UDPDiscoveryService:
         broadcast_address: str = "255.255.255.255",
         broadcast_interval: float = DEFAULT_BROADCAST_INTERVAL,
         poll_timeout: float = DEFAULT_POLL_TIMEOUT,
+        advertised_host: str | None = None,
     ) -> None:
         if not peer_id:
             raise ValueError("peer_id must be non-empty")
@@ -73,9 +125,12 @@ class UDPDiscoveryService:
             raise ValueError("discovery_port must be in range 0..65535")
         if broadcast_interval <= 0:
             raise ValueError("broadcast_interval must be positive")
+        if advertised_host is not None:
+            advertised_host = _normalize_advertised_host(advertised_host)
 
         self.peer_id = peer_id
         self.tcp_port = tcp_port
+        self.advertised_host = advertised_host
         self.peer_store = peer_store
         self.discovery_port = discovery_port
         self.broadcast_address = broadcast_address
@@ -120,7 +175,11 @@ class UDPDiscoveryService:
         if self._send_sock is None:
             raise RuntimeError("Discovery send socket is not initialized")
 
-        packet = encode_announcement(self.peer_id, self.tcp_port)
+        packet = encode_announcement(
+            self.peer_id,
+            self.tcp_port,
+            self.advertised_host,
+        )
         self._send_sock.sendto(packet, (self.broadcast_address, self.discovery_port))
 
     def start(self) -> None:
@@ -159,18 +218,17 @@ class UDPDiscoveryService:
                     break
                 continue
 
-            parsed = decode_announcement(data)
+            parsed = decode_announcement(data, include_host=True)
             if parsed is None:
                 continue
 
-            remote_peer_id, remote_tcp_port = parsed
+            remote_peer_id, remote_tcp_port, remote_host = parsed
             if remote_peer_id == self.peer_id:
                 continue
 
-            sender_host = str(addr[0])
             self.peer_store.upsert(
                 peer_id=remote_peer_id,
-                host=sender_host,
+                host=remote_host or str(addr[0]),
                 tcp_port=remote_tcp_port,
             )
             self.peer_store.prune_expired()
